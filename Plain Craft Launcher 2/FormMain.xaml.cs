@@ -320,27 +320,7 @@ public partial class FormMain
 
 
 #endif
-                // EULA 提示
-                if (!States.System.LauncherEula)
-                    switch ((DialogService.Instance.Show(new TextDialogRequest
-                    {
-                        Title = Lang.Text("Main.Eula.Title"),
-                        Content = Lang.Text("Main.Eula.Message"),
-                        Buttons = DialogButtons.From(DialogButton.Create(Lang.Text("Common.Action.Agree")), DialogButton.Create(Lang.Text("Common.Action.Decline")), DialogButton.Create(Lang.Text("Main.Eula.View"), () => Common.OpenWebsite("https://shimo.im/docs/rGrd8pY8xWkt6ryW"))),
-                        ForceWait = true
-                    }).Result?.Button ?? 0))
-                    {
-                        case 1:
-                            {
-                                States.System.LauncherEula = true;
-                                break;
-                            }
-                        case 2:
-                            {
-                                EndProgram(false);
-                                break;
-                            }
-                    }
+                // PCL-KSP: 已移除启动时的 PCL 用户协议 / 免责声明弹窗（内容与链接均属于上游 PCL，不再适用）。
 
                 // PCL-KSP: Telemetry consent prompt removed; telemetry is disabled at service level.
                 // 启动加载器池
