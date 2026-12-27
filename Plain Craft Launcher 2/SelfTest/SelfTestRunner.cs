@@ -903,6 +903,124 @@ public static class SelfTestRunner
                 CKAN.NetAsyncDownloader.GitHubAccelerationPrefix = oldPrefix;
             }
         });
+
+        await CaseAsync("ckan/download-bridge-parallel", async () =>
+        {
+            // 本地假服务：每个连接先等 400ms 再回应，统计最大同时在处理的请求数，验证多个 target 并行下载。
+            var delayMs = 400;
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            var active = 0;
+            var maxActive = 0;
+            var requests = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            using var serverCts = new System.Threading.CancellationTokenSource();
+            var serverTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!serverCts.IsCancellationRequested)
+                    {
+                        var client = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                        _ = Task.Run(async () =>
+                        {
+                            var current = System.Threading.Interlocked.Increment(ref active);
+                            while (true)
+                            {
+                                var m = System.Threading.Volatile.Read(ref maxActive);
+                                if (current <= m || System.Threading.Interlocked.CompareExchange(ref maxActive, current, m) == m) break;
+                            }
+                            try
+                            {
+                                using (client)
+                                using (var stream = client.GetStream())
+                                {
+                                    var sb = new System.Text.StringBuilder();
+                                    var buf = new byte[4096];
+                                    while (!sb.ToString().Contains("\r\n\r\n"))
+                                    {
+                                        var n = await stream.ReadAsync(buf, 0, buf.Length, serverCts.Token).ConfigureAwait(false);
+                                        if (n <= 0) break;
+                                        sb.Append(System.Text.Encoding.ASCII.GetString(buf, 0, n));
+                                    }
+                                    var firstLine = sb.ToString().Split('\n')[0].Trim();
+                                    requests.Enqueue(firstLine);
+                                    var parts = firstLine.Split(' ');
+                                    var path = parts.Length > 1 ? parts[1] : "/";
+                                    await Task.Delay(delayMs, serverCts.Token).ConfigureAwait(false);
+                                    var body = System.Text.Encoding.UTF8.GetBytes("parallel-ok:" + path);
+                                    var header = System.Text.Encoding.ASCII.GetBytes(
+                                        $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n");
+                                    await stream.WriteAsync(header, 0, header.Length, serverCts.Token).ConfigureAwait(false);
+                                    await stream.WriteAsync(body, 0, body.Length, serverCts.Token).ConfigureAwait(false);
+                                    await stream.FlushAsync(serverCts.Token).ConfigureAwait(false);
+                                }
+                            }
+                            catch { }
+                            finally { System.Threading.Interlocked.Decrement(ref active); }
+                        });
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (ObjectDisposedException) { }
+                catch (System.Net.Sockets.SocketException) { }
+            });
+
+            var tmpFiles = new List<string>();
+            try
+            {
+                var targets = new List<CKAN.NetAsyncDownloader.DownloadTarget>();
+                for (var i = 0; i < 3; i++)
+                {
+                    var tmp = Path.Combine(Path.GetTempPath(), $"pcl-bridge-par-{Guid.NewGuid():N}.bin");
+                    tmpFiles.Add(tmp);
+                    targets.Add(new CKAN.NetAsyncDownloader.DownloadTargetFile(
+                        new Uri($"http://127.0.0.1:{port}/p{i}.bin"), tmp, 0));
+                }
+                var dl = new CKAN.NetAsyncDownloader(new CKAN.NullUser(),
+                    () => System.Security.Cryptography.SHA256.Create(), "Pcl.Ckan.SelfTest");
+                var completed = 0;
+                var completedErrors = new List<Exception>();
+                var doneLock = new object();
+                dl.onOneCompleted += (t, err, etag, hash) =>
+                {
+                    lock (doneLock)
+                    {
+                        if (err != null) completedErrors.Add(err);
+                        completed++;
+                    }
+                };
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                dl.DownloadAndWait(targets);
+                sw.Stop();
+
+                if (completed != targets.Count)
+                    throw new InvalidOperationException($"onOneCompleted 次数 {completed} ≠ {targets.Count}");
+                if (completedErrors.Count > 0)
+                    throw new InvalidOperationException("下载出错：" + completedErrors[0].Message);
+                for (var i = 0; i < targets.Count; i++)
+                {
+                    var actual = File.ReadAllText(tmpFiles[i]);
+                    var expect = "parallel-ok:/p" + i + ".bin";
+                    if (actual != expect)
+                        throw new InvalidOperationException($"第 {i} 个文件内容不对：{actual}");
+                }
+                if (maxActive < 2)
+                    throw new InvalidOperationException($"未检测到并行下载：最大同时连接数={maxActive}，耗时 {sw.ElapsedMilliseconds}ms，请求={string.Join(" | ", requests)}");
+                return $"3 个目标并行下载：最大同时连接 {maxActive}，请求 {requests.Count} 次，耗时 {sw.ElapsedMilliseconds}ms";
+            }
+            finally
+            {
+                serverCts.Cancel();
+                try { listener.Stop(); } catch { }
+                try { await serverTask.ConfigureAwait(false); } catch { }
+                foreach (var f in tmpFiles)
+                {
+                    try { if (File.Exists(f)) File.Delete(f); } catch { }
+                }
+            }
+        });
         await CaseSkipAsync("ckan/scan-unmanaged", "会写注册表（非只读），本轮不执行，避免改动你的实例状态");
     }
 

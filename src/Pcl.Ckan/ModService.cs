@@ -301,19 +301,39 @@ public sealed class ModService : IModService, IDisposable
         var swRefresh = Stopwatch.StartNew();
         try
         {
-            var repos = DistinctRepos(_registryManager.registry.Repositories.Values);
+            var repos = DistinctRepos(_registryManager.registry.Repositories.Values).ToList();
             var refreshed = new List<string>();
             var failed = new List<string>();
             string? lastError = null;
 
-            // 逐源刷新：每个源独立超时与容错，某个镜像（如已下线的 api.kerbcat.cn）不可用
-            // 不会拖垮其它可用源。
-            foreach (var repo in repos)
+            // 所有仓库索引一次性交给下载桥接层并行下载（同时下载的文件数由 PCL 下载连接数设置限制）；
+            // 单个源失败/超时不会拖垮其它可用源：成功入库，失败在 failedRepos 中返回。
+            if (repos.Count > 0)
             {
-                if (TryRefreshRepo(repo, cancellationToken, ref lastError))
-                    refreshed.Add(repo.name);
-                else
-                    failed.Add(repo.name);
+                using var refreshCts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                refreshCts.CancelAfter(TimeSpan.FromSeconds(120));
+                var downloader = new NetAsyncDownloader(_user,
+                    () => (System.Security.Cryptography.HashAlgorithm?)null,
+                    UserAgent,
+                    refreshCts.Token);
+                var swUpdate = Stopwatch.StartNew();
+                try
+                {
+                    lock (_repoLock)
+                    {
+                        var result = _repoData.Update(repos, _instance!.Game, false, downloader, _user, UserAgent, out var failedRepos);
+                        var failedSet = new HashSet<CKAN.Repository>(failedRepos);
+                        refreshed.AddRange(repos.Where(r => !failedSet.Contains(r)).Select(r => r.name));
+                        failed.AddRange(failedRepos.Select(r => r.name));
+                        Trace($"仓库 Update 完成: {result}（{swUpdate.ElapsedMilliseconds}ms）");
+                    }
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    lastError = ex.Message;
+                    Trace($"仓库 Update 失败（{swUpdate.ElapsedMilliseconds}ms）: {ex.GetType().Name}: {ex.Message}");
+                    failed.AddRange(repos.Select(r => r.name));
+                }
             }
 
             // 配置的源全部不可用时回退官方源（github.com 地址由下载桥接层自动套加速前缀）再试一次。
@@ -323,9 +343,14 @@ public sealed class ModService : IModService, IDisposable
                 if (official != null && !repos.Any(r => r.Equals(official)))
                 {
                     if (TryRefreshRepo(official, cancellationToken, ref lastError))
+                    {
                         refreshed.Add(official.name);
-                    else
+                        failed.Remove(official.name);
+                    }
+                    else if (!failed.Contains(official.name))
+                    {
                         failed.Add(official.name);
+                    }
                 }
             }
 

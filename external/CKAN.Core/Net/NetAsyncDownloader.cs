@@ -16,6 +16,8 @@ namespace CKAN
     /// PCL-KSP：原版 CKAN 基于 WebClient 的下载实现已被掏空，保留对外 API（构造函数、事件、
     /// DownloadAndWait、DownloadWithProgress），实际下载静默转发给 PCL 下载引擎
     /// （PCL.Network.FileDownloader，自带分段/重试/超时控制）。
+    /// 多个目标并行下载：同时进行的文件数受 PCL 下载连接数设置限制，连接总量与限速由 PCL 的
+    /// DownloadResourceManager 统一协调。
     /// GitHub 加速前缀（镜像）在这里统一处理：github.com 地址会被改写为
     /// 「加速前缀 + 原地址」优先尝试，原始地址保留在列表里作为回退。
     /// </summary>
@@ -50,6 +52,18 @@ namespace CKAN
         private readonly ByteRateCounter rateCounter = new ByteRateCounter();
         private readonly CancellationToken cancelToken;
 
+        // 并行下载时多个目标线程共用这些状态：进度/完成/消息回调统一在主锁内串行触发，
+        // 避免订阅方（StringBuilderUser 事件、NetModuleCache、RepositoryDataManager 等）被并发调用。
+        private readonly object progressGate = new object();
+        private readonly object completionGate = new object();
+        private readonly object messageGate = new object();
+
+        /// <summary>并行下载的最大同时文件数（对齐 PCL LoaderDownload 的口径：用户设置的下载连接数）。</summary>
+        private static int MaxParallelDownloads
+            => Math.Clamp(PCL.Network.NetFacade.NetTaskConnectionLimit,
+                          1,
+                          PCL.Network.NetFacade.NetTaskConnectionLimitMax);
+
         /// <summary>
         /// Returns a perfectly boring NetAsyncDownloader
         /// </summary>
@@ -81,7 +95,7 @@ namespace CKAN
 
         /// <summary>
         /// Start a new batch of downloads.
-        /// 保留原签名，内部转发给 PCL 下载引擎执行。
+        /// 保留原签名，内部把每个 target 转发给 PCL 下载引擎并行执行。
         /// </summary>
         public void DownloadAndWait(IReadOnlyCollection<DownloadTarget> targets)
         {
@@ -90,76 +104,52 @@ namespace CKAN
                 return;
             }
 
-            var errors = new List<KeyValuePair<DownloadTarget, Exception>>();
-            var batchTotal = targets.Sum(t => Math.Max(0L, t.size));
-            long completedBytes = 0;
+            var targetList = targets.ToList();
+            var count = targetList.Count;
+            var batchTotal = targetList.Sum(t => Math.Max(0L, t.size));
+            var progress = new BatchProgress(this, batchTotal, count);
+
+            var downloadErrors = new Exception?[count];
+            var handlerErrors = new Exception?[count];
+            var cancelled = new bool[count];
+
+            var maxParallel = Math.Max(1, Math.Min(count, MaxParallelDownloads));
+            using var slots = new SemaphoreSlim(maxParallel, maxParallel);
 
             rateCounter.Start();
             try
             {
-                foreach (var target in targets)
+                var tasks = new Task[count];
+                for (var i = 0; i < count; i++)
                 {
-                    if (cancelToken.IsCancellationRequested)
-                    {
-                        throw new CancelledActionKraken(Properties.Resources.NetAsyncDownloaderCancelled);
-                    }
-
-                    var urls = BuildUrlList(target.urls);
-                    if (urls.Count == 0)
-                    {
-                        var noUrlError = new UriFormatException("没有可用的下载地址");
-                        errors.Add(new KeyValuePair<DownloadTarget, Exception>(target, noUrlError));
-                        FireCompleted(target, noUrlError, null, "");
-                        continue;
-                    }
-
-                    // Encode spaces to avoid confusing URL parsers
-                    User.RaiseMessage(Properties.Resources.NetAsyncDownloaderDownloading,
-                        urls[0].Replace(" ", "%20"));
-
-                    Exception? error = null;
-                    string? etag = null;
-                    var hash = "";
-                    try
-                    {
-                        DownloadTargetCore(target, urls, batchTotal, completedBytes, out etag, out hash);
-                    }
-                    catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
-                    {
-                        log.Debug("Throwing cancellation kraken");
-                        throw new CancelledActionKraken(Properties.Resources.NetAsyncDownloaderCancelled);
-                    }
-                    catch (Exception ex)
-                    {
-                        error = ex;
-                    }
-
-                    if (error != null)
-                    {
-                        log.InfoFormat("Error downloading {0}: {1}", string.Join(", ", urls), error.Message);
-                        errors.Add(new KeyValuePair<DownloadTarget, Exception>(target, error));
-                    }
-                    else
-                    {
-                        log.InfoFormat("Finished downloading {0}", string.Join(", ", urls));
-                    }
-
-                    completedBytes += Math.Max(0L, target.size);
-
-                    try
-                    {
-                        onOneCompleted?.Invoke(target, error, etag, hash);
-                    }
-                    catch (Exception ex)
-                    {
-                        log.Warn("onOneCompleted threw", ex);
-                        errors.Add(new KeyValuePair<DownloadTarget, Exception>(target, ex));
-                    }
+                    var index = i;
+                    tasks[i] = Task.Run(() => RunTargetAsync(index, targetList[index], progress, slots,
+                                                             downloadErrors, handlerErrors, cancelled));
                 }
+                Task.WhenAll(tasks).GetAwaiter().GetResult();
             }
             finally
             {
                 rateCounter.Stop();
+            }
+
+            if (cancelToken.IsCancellationRequested || cancelled.Any(c => c))
+            {
+                log.Debug("Throwing cancellation kraken");
+                throw new CancelledActionKraken(Properties.Resources.NetAsyncDownloaderCancelled);
+            }
+
+            var errors = new List<KeyValuePair<DownloadTarget, Exception>>();
+            for (var i = 0; i < count; i++)
+            {
+                if (downloadErrors[i] is Exception downloadError)
+                {
+                    errors.Add(new KeyValuePair<DownloadTarget, Exception>(targetList[i], downloadError));
+                }
+                if (handlerErrors[i] is Exception handlerError)
+                {
+                    errors.Add(new KeyValuePair<DownloadTarget, Exception>(targetList[i], handlerError));
+                }
             }
 
             if (errors.Count > 0)
@@ -170,30 +160,124 @@ namespace CKAN
             log.Debug("Done downloading");
         }
 
-        private void FireCompleted(DownloadTarget target, Exception? error, string? etag, string hash)
+        private async Task RunTargetAsync(int index,
+                                          DownloadTarget target,
+                                          BatchProgress progress,
+                                          SemaphoreSlim slots,
+                                          Exception?[] downloadErrors,
+                                          Exception?[] handlerErrors,
+                                          bool[] cancelled)
+        {
+            var entered = false;
+            try
+            {
+                try
+                {
+                    await slots.WaitAsync(cancelToken).ConfigureAwait(false);
+                    entered = true;
+                }
+                catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
+                {
+                    cancelled[index] = true;
+                    return;
+                }
+
+                if (cancelToken.IsCancellationRequested)
+                {
+                    cancelled[index] = true;
+                    return;
+                }
+
+                var urls = BuildUrlList(target.urls);
+                if (urls.Count == 0)
+                {
+                    var noUrlError = new UriFormatException("没有可用的下载地址");
+                    downloadErrors[index] = noUrlError;
+                    handlerErrors[index] = FireCompleted(target, noUrlError, null, "");
+                    return;
+                }
+
+                // Encode spaces to avoid confusing URL parsers
+                lock (messageGate)
+                {
+                    User.RaiseMessage(Properties.Resources.NetAsyncDownloaderDownloading,
+                        urls[0].Replace(" ", "%20"));
+                }
+
+                Exception? error = null;
+                string? etag = null;
+                var hash = "";
+                try
+                {
+                    (etag, hash) = await DownloadTargetCoreAsync(target, urls, index, progress)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
+                {
+                    cancelled[index] = true;
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+
+                progress.MarkCompleted(index, Math.Max(0L, target.size));
+
+                if (error != null)
+                {
+                    log.InfoFormat("Error downloading {0}: {1}", string.Join(", ", urls), error.Message);
+                    downloadErrors[index] = error;
+                }
+                else
+                {
+                    log.InfoFormat("Finished downloading {0}", string.Join(", ", urls));
+                }
+
+                handlerErrors[index] = FireCompleted(target, error, etag, hash);
+            }
+            catch (Exception ex)
+            {
+                downloadErrors[index] = ex;
+                log.Warn("Download target task failed", ex);
+            }
+            finally
+            {
+                if (entered)
+                {
+                    slots.Release();
+                }
+            }
+        }
+
+        private Exception? FireCompleted(DownloadTarget target, Exception? error, string? etag, string hash)
         {
             try
             {
-                onOneCompleted?.Invoke(target, error, etag, hash);
+                lock (completionGate)
+                {
+                    onOneCompleted?.Invoke(target, error, etag, hash);
+                }
+                return null;
             }
             catch (Exception ex)
             {
                 log.Warn("onOneCompleted threw", ex);
+                return ex;
             }
         }
 
         /// <summary>
         /// 把 CKAN 的下载目标转发给 PCL 下载引擎执行。
         /// </summary>
-        private void DownloadTargetCore(DownloadTarget target,
-                                        List<string>   urls,
-                                        long           batchTotal,
-                                        long           completedBytes,
-                                        out string?    etag,
-                                        out string     hash)
+        private async Task<(string? etag, string hash)> DownloadTargetCoreAsync(
+            DownloadTarget target,
+            List<string>   urls,
+            int            index,
+            BatchProgress  progress)
         {
-            etag = null;
-            hash = "";
+            string? etag = null;
+            var hash = "";
 
             string localPath;
             string? tempFile = null;
@@ -216,7 +300,7 @@ namespace CKAN
                     try
                     {
                         var total = tracked.TotalSize > 0 ? tracked.TotalSize : target.size;
-                        ReportProgress(target, total, tracked.DownloadedBytes, batchTotal, completedBytes);
+                        progress.Report(index, target, total, tracked.DownloadedBytes);
                         await Task.Delay(200, pumpCts.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
@@ -235,10 +319,10 @@ namespace CKAN
             {
                 if (target.size > 0)
                 {
-                    ReportProgress(target, target.size, 0, batchTotal, completedBytes);
+                    progress.Report(index, target, target.size, 0);
                 }
 
-                PCL.Network.FileDownloader.DownloadAsync(
+                await PCL.Network.FileDownloader.DownloadAsync(
                         urls,
                         localPath,
                         useBrowserUserAgent: false,
@@ -246,9 +330,7 @@ namespace CKAN
                         cancellationToken: cancelToken,
                         enableParallelChunks: true,
                         trackedFile: tracked)
-                    .ConfigureAwait(false)
-                    .GetAwaiter()
-                    .GetResult();
+                    .ConfigureAwait(false);
 
                 // CKAN 仓库元数据靠 ETag 判断能否跳过下次刷新；PCL 下载器不回传响应头，这里对仓库流目标补一次 HEAD 取 ETag
                 if (target is DownloadTargetStream && target.urls.Count > 0)
@@ -295,13 +377,18 @@ namespace CKAN
                     log.Debug("CalculateSize failed", ex);
                 }
 
-                ReportProgress(target, Math.Max(target.size, 0),
-                    Math.Max(0L, target.size), batchTotal, completedBytes);
+                var finalSize = Math.Max(target.size, 0L);
+                var finalDownloaded = finalSize > 0 ? finalSize : Math.Max(0L, tracked.DownloadedBytes);
+                progress.Report(index, target,
+                    finalSize > 0 ? finalSize : finalDownloaded,
+                    finalDownloaded);
+
+                return (etag, hash);
             }
             finally
             {
                 pumpCts.Cancel();
-                try { pump.Wait(1000); } catch { }
+                try { await pump.ConfigureAwait(false); } catch { }
                 if (tempFile != null)
                 {
                     TryDelete(tempFile);
@@ -360,45 +447,6 @@ namespace CKAN
             return p;
         }
 
-        private void ReportProgress(DownloadTarget target,
-                                    long           total,
-                                    long           downloaded,
-                                    long           batchTotal,
-                                    long           completedBytes)
-        {
-            var remaining = total > 0 ? Math.Max(0L, total - downloaded) : 0L;
-            try
-            {
-                TargetProgress?.Invoke(target, remaining, total);
-            }
-            catch (Exception ex)
-            {
-                log.Debug("TargetProgress handler failed", ex);
-            }
-
-            if (batchTotal > 0)
-            {
-                rateCounter.Size = batchTotal;
-                rateCounter.BytesLeft = Math.Max(0L, batchTotal - completedBytes - downloaded);
-            }
-            else
-            {
-                // 元数据缺大小时按原版语义保持 Size=0、BytesLeft 为负数，
-                // 供 StringBuilderUser 用 ExpectedBytes 换算百分比。
-                rateCounter.Size = 0;
-                rateCounter.BytesLeft = -(completedBytes + downloaded);
-            }
-
-            try
-            {
-                OverallProgress?.Invoke(rateCounter);
-            }
-            catch (Exception ex)
-            {
-                log.Debug("OverallProgress handler failed", ex);
-            }
-        }
-
         private static void TryDelete(string path)
         {
             try
@@ -411,6 +459,93 @@ namespace CKAN
             catch
             {
                 // best effort
+            }
+        }
+
+        /// <summary>
+        /// 并行批次的总体进度：每个目标维护“已计入”的字节数，汇总为总消耗后驱动 ByteRateCounter。
+        /// 所有事件都在 progressGate 锁内触发，保证订阅方串行收到回调。
+        /// </summary>
+        private sealed class BatchProgress
+        {
+            private readonly NetAsyncDownloader owner;
+            private readonly long batchTotal;
+            private readonly long[] contributions;
+            private long consumed;
+
+            public BatchProgress(NetAsyncDownloader owner, long batchTotal, int count)
+            {
+                this.owner = owner;
+                this.batchTotal = batchTotal;
+                contributions = new long[count];
+            }
+
+            public void Report(int index, DownloadTarget target, long total, long downloaded)
+            {
+                var remaining = total > 0 ? Math.Max(0L, total - downloaded) : 0L;
+                lock (owner.progressGate)
+                {
+                    SetContributionLocked(index, downloaded);
+                    try
+                    {
+                        owner.TargetProgress?.Invoke(target, remaining, total);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.Debug("TargetProgress handler failed", ex);
+                    }
+                    RaiseOverallLocked();
+                }
+            }
+
+            public void MarkCompleted(int index, long completedSize)
+            {
+                lock (owner.progressGate)
+                {
+                    var value = completedSize > 0 ? completedSize : contributions[index];
+                    if (value == contributions[index])
+                    {
+                        return;
+                    }
+                    SetContributionLocked(index, value);
+                    RaiseOverallLocked();
+                }
+            }
+
+            private void SetContributionLocked(int index, long value)
+            {
+                var clamped = Math.Max(0L, value);
+                var delta = clamped - contributions[index];
+                if (delta != 0)
+                {
+                    contributions[index] = clamped;
+                    consumed += delta;
+                }
+            }
+
+            private void RaiseOverallLocked()
+            {
+                if (batchTotal > 0)
+                {
+                    owner.rateCounter.Size = batchTotal;
+                    owner.rateCounter.BytesLeft = Math.Max(0L, batchTotal - consumed);
+                }
+                else
+                {
+                    // 元数据缺大小时按原版语义保持 Size=0、BytesLeft 为负数，
+                    // 供 StringBuilderUser 用 ExpectedBytes 换算百分比。
+                    owner.rateCounter.Size = 0;
+                    owner.rateCounter.BytesLeft = -consumed;
+                }
+
+                try
+                {
+                    owner.OverallProgress?.Invoke(owner.rateCounter);
+                }
+                catch (Exception ex)
+                {
+                    log.Debug("OverallProgress handler failed", ex);
+                }
             }
         }
     }

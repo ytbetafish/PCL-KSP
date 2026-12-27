@@ -147,7 +147,23 @@ namespace CKAN
                                    NetAsyncDownloader              downloader,
                                    IUser                           user,
                                    string?                         userAgent = null)
+            => Update(repos, game, skipETags, downloader, user, userAgent, out _);
+
+        /// <summary>
+        /// 同 <see cref="Update(IReadOnlyCollection{Repository}, IGame, bool, NetAsyncDownloader, IUser, string?)"/>，
+        /// 但允许多个仓库目标并行下载并逐源容错：单个源下载/解析失败不影响其它成功的源，
+        /// 失败源列表通过 <paramref name="failedRepos"/> 返回；全部失败时仍抛 <see cref="DownloadErrorsKraken"/>。
+        /// </summary>
+        public UpdateResult Update(IReadOnlyCollection<Repository> repos,
+                                   IGame                           game,
+                                   bool                            skipETags,
+                                   NetAsyncDownloader              downloader,
+                                   IUser                           user,
+                                   string?                         userAgent,
+                                   out IReadOnlyList<Repository>   failedRepos)
         {
+            failedRepos = Array.Empty<Repository>();
+
             // Get latest copy of the game versions data (remote build map)
             user.RaiseMessage(Properties.Resources.NetRepoUpdatingBuildMap);
             game.RefreshVersions(userAgent);
@@ -173,18 +189,49 @@ namespace CKAN
             }
 
             downloader.onOneCompleted += setETag;
+            var trackLock = new object();
+            var completedTargets = new HashSet<NetAsyncDownloader.DownloadTarget>();
+            var failedTargets = new Dictionary<NetAsyncDownloader.DownloadTarget, Exception>();
+            void TrackCompletion(NetAsyncDownloader.DownloadTarget target,
+                                 Exception?                        error,
+                                 string?                           etag,
+                                 string                            sha256)
+            {
+                lock (trackLock)
+                {
+                    if (error == null)
+                    {
+                        completedTargets.Add(target);
+                    }
+                    else
+                    {
+                        failedTargets[target] = error;
+                    }
+                }
+            }
+            downloader.onOneCompleted += TrackCompletion;
             try
             {
-                // Download metadata
+                // Download metadata（并行转发给 PCL 下载引擎，多个仓库索引同时下载）
                 var targets = toUpdate.Select(r => r.uri == null
                                                    ? null
                                                    : new NetAsyncDownloader.DownloadTargetStream(r.uri))
                                       .OfType<NetAsyncDownloader.DownloadTargetStream>()
                                       .ToArray();
-                downloader.DownloadAndWait(targets);
+                Exception? batchError = null;
+                try
+                {
+                    downloader.DownloadAndWait(targets);
+                }
+                catch (Exception exc) when (exc is DownloadErrorsKraken or CancelledActionKraken)
+                {
+                    // 部分目标成功、部分失败/超时被取消：成功的照常入库，失败的记入 failedRepos
+                    batchError = exc;
+                }
 
-                // If we get to this point, the downloads were successful
-                // Load them
+                var failed = new List<Repository>();
+                var failedErrors = new List<KeyValuePair<NetAsyncDownloader.DownloadTarget, Exception>>();
+                // Load the successful ones
                 string msg = "";
                 var progress = new ProgressFilesOffsetsToPercent(
                     new ProgressImmediate<int>(p => user.RaiseProgress(msg, p)),
@@ -193,6 +240,28 @@ namespace CKAN
                 {
                     msg = string.Format(Properties.Resources.NetRepoLoadingModulesFromRepo,
                                         repo.name);
+                    bool succeeded;
+                    lock (trackLock)
+                    {
+                        succeeded = completedTargets.Contains(target);
+                    }
+                    if (!succeeded)
+                    {
+                        failed.Add(repo);
+                        Exception err;
+                        lock (trackLock)
+                        {
+                            if (!failedTargets.TryGetValue(target, out var trackedErr))
+                            {
+                                trackedErr = batchError ?? new IOException($"仓库下载失败: {repo.name}");
+                            }
+                            err = trackedErr;
+                        }
+                        failedErrors.Add(new KeyValuePair<NetAsyncDownloader.DownloadTarget, Exception>(target, err));
+                        log.InfoFormat("Repository download failed, skipped: {0}: {1}", repo.name, err.Message);
+                        progress.NextFile();
+                        continue;
+                    }
                     log.InfoFormat("Loading repo stream...");
                     try
                     {
@@ -208,16 +277,40 @@ namespace CKAN
                     }
                     catch (UnsupportedKraken kraken)
                     {
-                        // Show parsing errors in the Downloads Failed popup
-                        throw new DownloadErrorsKraken(target, kraken);
+                        // 单源解析失败只跳过该源，其它成功的源仍可入库
+                        failed.Add(repo);
+                        failedErrors.Add(new KeyValuePair<NetAsyncDownloader.DownloadTarget, Exception>(target, kraken));
+                        log.InfoFormat("Repository data unsupported, skipped: {0}: {1}", repo.name, kraken.Message);
+                    }
+                    catch (Exception exc)
+                    {
+                        failed.Add(repo);
+                        failedErrors.Add(new KeyValuePair<NetAsyncDownloader.DownloadTarget, Exception>(target, exc));
+                        log.WarnFormat("Repository data load failed, skipped: {0}: {1}", repo.name, exc.Message);
                     }
                     progress.NextFile();
                 }
+
+                var updatedRepos = toUpdate.Except(failed).ToArray();
+                failedRepos = failed;
+                if (updatedRepos.Length == 0 && failedErrors.Count > 0)
+                {
+                    // 全部失败：沿用原有约定抛 DownloadErrorsKraken（调用方走回退/报错）
+                    throw new DownloadErrorsKraken(failedErrors);
+                }
+
                 // Commit these etags to disk
                 saveETags();
 
                 // Fire an event so affected registry objects can clear their caches
-                Updated?.Invoke(toUpdate);
+                if (updatedRepos.Length > 0)
+                {
+                    Updated?.Invoke(updatedRepos);
+                }
+
+                return repositoriesData.Values.Any(repoData => repoData.UnsupportedSpec)
+                    ? UpdateResult.OutdatedClient
+                    : UpdateResult.Updated;
             }
             catch (DownloadErrorsKraken)
             {
@@ -237,13 +330,10 @@ namespace CKAN
             }
             finally
             {
-                // Teardown event handler with or without an exception
+                // Teardown event handlers with or without an exception
                 downloader.onOneCompleted -= setETag;
+                downloader.onOneCompleted -= TrackCompletion;
             }
-
-            return repositoriesData.Values.Any(repoData => repoData.UnsupportedSpec)
-                ? UpdateResult.OutdatedClient
-                : UpdateResult.Updated;
         }
 
         /// <summary>
