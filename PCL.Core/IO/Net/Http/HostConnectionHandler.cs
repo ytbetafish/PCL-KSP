@@ -93,7 +93,8 @@ public class HostConnectionHandler
             cancellationSource.Cancel();
             _ = _CleanupUnusedConnectionsAsync(connectionTasks, null).ConfigureAwait(false);
 
-            LogWrapper.Error(ex, ModuleName, $"All connection attempts failed for {host}");
+            // 连接尝试失败属于可重试/可回退的中间失败，记告警日志即可，不用 Error 级触发红色错误提示条
+            LogWrapper.Warn(ex, ModuleName, $"All connection attempts failed for {host}");
             throw new HttpRequestException($"Connection failed for {host}", ex);
         }
         finally

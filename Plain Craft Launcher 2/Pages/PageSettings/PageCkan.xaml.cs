@@ -63,6 +63,7 @@ public partial class PageCkan
         if (_loadingGitHubAccel || !user) return;
         KspSettings.Current.GitHubAccelerationEnabled = ChkGitHubAccel.Checked == true;
         KspSettings.Save();
+        CKAN.NetAsyncDownloader.GitHubAccelerationEnabled = KspSettings.Current.GitHubAccelerationEnabled;
         LabCkanStatus.Text = ChkGitHubAccel.Checked == true ? "已启用 GitHub 下载加速。" : "已关闭 GitHub 下载加速。";
     }
 
@@ -89,6 +90,7 @@ public partial class PageCkan
         if (!prefix.EndsWith("/", System.StringComparison.Ordinal)) prefix += "/";
         KspSettings.Current.GitHubAccelerationPrefix = prefix;
         KspSettings.Save();
+        CKAN.NetAsyncDownloader.GitHubAccelerationPrefix = prefix;
         LabCkanStatus.Text = "加速前缀已保存：" + prefix;
     }
 
@@ -130,6 +132,8 @@ public partial class PageCkan
             svc.MirrorUrls = TxtMirrorUrls.Text.Split(new[]{'\r','\n'}, System.StringSplitOptions.RemoveEmptyEntries)
                             .Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
             svc.OfficialRepoUrl = KspSettings.Current.CkanMasterRepoUrl;
+            svc.GitHubAccelerationEnabled = KspSettings.Current.GitHubAccelerationEnabled;
+            svc.GitHubAccelerationPrefix = KspSettings.Current.GitHubAccelerationPrefix ?? "";
             svc.RepoStrategy = (CboStrategy.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag as string ?? "OfficialFirst";
             await svc.RefreshMasterRegistryAsync();
             LabCkanStatus.Text = "索引刷新完成。";

@@ -1,17 +1,23 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
-using System.Net;
 using System.Security.Cryptography;
 using System.Threading;
+using System.Threading.Tasks;
 
-using Autofac;
 using log4net;
 
 namespace CKAN
 {
     /// <summary>
     /// Download lots of files at once!
+    ///
+    /// PCL-KSP：原版 CKAN 基于 WebClient 的下载实现已被掏空，保留对外 API（构造函数、事件、
+    /// DownloadAndWait、DownloadWithProgress），实际下载静默转发给 PCL 下载引擎
+    /// （PCL.Network.FileDownloader，自带分段/重试/超时控制）。
+    /// GitHub 加速前缀（镜像）在这里统一处理：github.com 地址会被改写为
+    /// 「加速前缀 + 原地址」优先尝试，原始地址保留在列表里作为回退。
     /// </summary>
     public partial class NetAsyncDownloader
     {
@@ -27,18 +33,6 @@ namespace CKAN
         public event Action<DownloadTarget, long, long>? TargetProgress;
         public event Action<ByteRateCounter>?            OverallProgress;
 
-        private readonly object dlMutex = new object();
-        private readonly List<DownloadPart> downloads       = new List<DownloadPart>();
-        private readonly List<DownloadPart> queuedDownloads = new List<DownloadPart>();
-        private int completed_downloads;
-
-        private readonly ByteRateCounter rateCounter = new ByteRateCounter();
-
-        // For inter-thread communication
-        private volatile bool download_canceled;
-        private readonly ManualResetEvent complete_or_canceled;
-        private readonly CancellationToken cancelToken;
-
         /// <summary>
         /// Invoked when a download completes or fails.
         /// </summary>
@@ -46,6 +40,15 @@ namespace CKAN
         /// <param>Exception thrown if failed</param>
         /// <param>ETag of the URL</param>
         public event Action<DownloadTarget, Exception?, string?, string>? onOneCompleted;
+
+        /// <summary>由启动器注入：是否启用 GitHub 加速前缀（镜像）。</summary>
+        public static bool GitHubAccelerationEnabled { get; set; }
+
+        /// <summary>由启动器注入：GitHub 加速前缀，如 https://ghfast.top/，直接拼在原地址前。</summary>
+        public static string GitHubAccelerationPrefix { get; set; } = "";
+
+        private readonly ByteRateCounter rateCounter = new ByteRateCounter();
+        private readonly CancellationToken cancelToken;
 
         /// <summary>
         /// Returns a perfectly boring NetAsyncDownloader
@@ -59,7 +62,6 @@ namespace CKAN
             this.userAgent = userAgent ?? Net.UserAgentString;
             this.getHashAlgo = getHashAlgo;
             this.cancelToken = cancelToken;
-            complete_or_canceled = new ManualResetEvent(false);
         }
 
         public static void DownloadWithProgress(IReadOnlyCollection<DownloadTarget> downloadTargets,
@@ -78,308 +80,337 @@ namespace CKAN
         }
 
         /// <summary>
-        /// Start a new batch of downloads
+        /// Start a new batch of downloads.
+        /// 保留原签名，内部转发给 PCL 下载引擎执行。
         /// </summary>
-        /// <param name="targets">The downloads to begin</param>
         public void DownloadAndWait(IReadOnlyCollection<DownloadTarget> targets)
         {
-            lock (dlMutex)
+            if (targets.Count == 0)
             {
-                if (downloads.Count + queuedDownloads.Count > completed_downloads)
-                {
-                    // Some downloads are still in progress, add to the current batch
-                    foreach (var target in targets)
-                    {
-                        DownloadModule(new DownloadPart(target, userAgent, SHA256.Create()));
-                    }
-                    // Wait for completion along with original caller
-                    // so we can handle completion tasks for the added mods
-                    complete_or_canceled.WaitOne();
-                    return;
-                }
-
-                completed_downloads = 0;
-                // Make sure we are ready to start a fresh batch
-                complete_or_canceled.Reset();
-
-                // Start the downloads!
-                Download(targets);
+                return;
             }
+
+            var errors = new List<KeyValuePair<DownloadTarget, Exception>>();
+            var batchTotal = targets.Sum(t => Math.Max(0L, t.size));
+            long completedBytes = 0;
 
             rateCounter.Start();
-
-            log.Debug("Waiting for downloads to finish...");
-            complete_or_canceled.WaitOne();
-
-            rateCounter.Stop();
-
-            log.Debug("Downloads finished");
-
-            var old_download_canceled = download_canceled;
-            // Set up the inter-thread comms for next time. Can not be done at the start
-            // of the method as the thread could pause on the opening line long enough for
-            // a user to cancel.
-
-            download_canceled = false;
-            complete_or_canceled.Reset();
-
-            log.Debug("Completion signal reset");
-
-            // If the user cancelled our progress, then signal that.
-            if (old_download_canceled || cancelToken.IsCancellationRequested)
+            try
             {
-                log.DebugFormat("User clicked cancel, discarding {0} queued downloads: {1}", queuedDownloads.Count, string.Join(", ", queuedDownloads.SelectMany(dl => dl.target.urls)));
-                // Ditch anything we haven't started
-                queuedDownloads.Clear();
-                // Abort all our traditional downloads, if there are any.
-                var inProgress = downloads.Where(dl => dl.bytesLeft > 0 && dl.error == null).ToList();
-                log.DebugFormat("Telling {0} in progress downloads to abort: {1}", inProgress.Count, string.Join(", ", inProgress.SelectMany(dl => dl.target.urls)));
-                foreach (var download in inProgress)
+                foreach (var target in targets)
                 {
-                    log.DebugFormat("Telling download of {0} to abort", string.Join(", ", download.target.urls));
-                    download.Abort();
-                    log.DebugFormat("Done requesting abort of {0}", string.Join(", ", download.target.urls));
+                    if (cancelToken.IsCancellationRequested)
+                    {
+                        throw new CancelledActionKraken(Properties.Resources.NetAsyncDownloaderCancelled);
+                    }
+
+                    var urls = BuildUrlList(target.urls);
+                    if (urls.Count == 0)
+                    {
+                        var noUrlError = new UriFormatException("没有可用的下载地址");
+                        errors.Add(new KeyValuePair<DownloadTarget, Exception>(target, noUrlError));
+                        FireCompleted(target, noUrlError, null, "");
+                        continue;
+                    }
+
+                    // Encode spaces to avoid confusing URL parsers
+                    User.RaiseMessage(Properties.Resources.NetAsyncDownloaderDownloading,
+                        urls[0].Replace(" ", "%20"));
+
+                    Exception? error = null;
+                    string? etag = null;
+                    var hash = "";
+                    try
+                    {
+                        DownloadTargetCore(target, urls, batchTotal, completedBytes, out etag, out hash);
+                    }
+                    catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
+                    {
+                        log.Debug("Throwing cancellation kraken");
+                        throw new CancelledActionKraken(Properties.Resources.NetAsyncDownloaderCancelled);
+                    }
+                    catch (Exception ex)
+                    {
+                        error = ex;
+                    }
+
+                    if (error != null)
+                    {
+                        log.InfoFormat("Error downloading {0}: {1}", string.Join(", ", urls), error.Message);
+                        errors.Add(new KeyValuePair<DownloadTarget, Exception>(target, error));
+                    }
+                    else
+                    {
+                        log.InfoFormat("Finished downloading {0}", string.Join(", ", urls));
+                    }
+
+                    completedBytes += Math.Max(0L, target.size);
+
+                    try
+                    {
+                        onOneCompleted?.Invoke(target, error, etag, hash);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.Warn("onOneCompleted threw", ex);
+                        errors.Add(new KeyValuePair<DownloadTarget, Exception>(target, ex));
+                    }
                 }
-
-                log.Debug("Throwing cancellation kraken");
-                // Signal to the caller that the user cancelled the download.
-                throw new CancelledActionKraken(Properties.Resources.NetAsyncDownloaderCancelled);
             }
-
-            // Check to see if we've had any errors. If so, then release the kraken!
-            var exceptions = downloads.SelectMany(dl => dl.error switch
-                                                        {
-                                                            DownloadErrorsKraken dlKrak => dlKrak.Exceptions,
-                                                            Exception => Enumerable.Repeat(
-                                                                new KeyValuePair<DownloadTarget, Exception>(dl.target, dl.error), 1),
-                                                            null => Enumerable.Empty<KeyValuePair<DownloadTarget, Exception>>(),
-                                                        })
-                                      .OfType<KeyValuePair<DownloadTarget, Exception>>()
-                                      .ToList();
-
-            if (exceptions.FirstOrDefault(pair => pair.Value is WebException
-                                                  {
-                                                      Status: WebExceptionStatus.SecureChannelFailure,
-                                                  })
-                is KeyValuePair<DownloadTarget, Exception>
-                {
-                    Key:   DownloadTarget { urls: { Count: > 0 } urls },
-                    Value: WebException wex,
-                })
+            finally
             {
-                throw new MissingCertificateKraken(urls.First(), null, wex);
+                rateCounter.Stop();
             }
 
-            var throttled = exceptions.Select(kvp => kvp.Value is WebException wex
-                                                     && wex.Response is HttpWebResponse hresp
-                                                     // Handle HTTP 403 used for throttling
-                                                     && hresp.StatusCode == HttpStatusCode.Forbidden
-                                                     && kvp.Key.urls.LastOrDefault() is Uri url
-                                                     && url.IsAbsoluteUri
-                                                     && Net.ThrottledHosts.TryGetValue(url.Host, out Uri? infoUrl)
-                                                     && infoUrl is not null
-                                                         ? new RequestThrottledKraken(url, infoUrl, wex)
-                                                         : null)
-                                      .OfType<RequestThrottledKraken>()
-                                      .FirstOrDefault();
-            if (throttled is not null)
+            if (errors.Count > 0)
             {
-                throw throttled;
+                throw new DownloadErrorsKraken(errors);
             }
 
-            if (exceptions.Count > 0)
-            {
-                throw new DownloadErrorsKraken(exceptions);
-            }
-
-            // Yay! Everything worked!
             log.Debug("Done downloading");
         }
 
-        /// <summary>
-        /// Downloads our files.
-        /// </summary>
-        /// <param name="targets">A collection of DownloadTargets</param>
-        private void Download(IReadOnlyCollection<DownloadTarget> targets)
+        private void FireCompleted(DownloadTarget target, Exception? error, string? etag, string hash)
         {
-            downloads.Clear();
-            queuedDownloads.Clear();
-            foreach (var t in targets)
+            try
             {
-                DownloadModule(new DownloadPart(t, userAgent, getHashAlgo?.Invoke()));
+                onOneCompleted?.Invoke(target, error, etag, hash);
+            }
+            catch (Exception ex)
+            {
+                log.Warn("onOneCompleted threw", ex);
             }
         }
 
-        private void DownloadModule(DownloadPart dl)
+        /// <summary>
+        /// 把 CKAN 的下载目标转发给 PCL 下载引擎执行。
+        /// </summary>
+        private void DownloadTargetCore(DownloadTarget target,
+                                        List<string>   urls,
+                                        long           batchTotal,
+                                        long           completedBytes,
+                                        out string?    etag,
+                                        out string     hash)
         {
-            if (shouldQueue(dl.CurrentUri))
+            etag = null;
+            hash = "";
+
+            string localPath;
+            string? tempFile = null;
+            if (target is DownloadTargetFile fileTarget)
             {
-                if (!queuedDownloads.Contains(dl))
-                {
-                    log.DebugFormat("Enqueuing download of {0}", dl.CurrentUri);
-                    // Throttled host already downloading, we will get back to this later
-                    queuedDownloads.Add(dl);
-                }
+                localPath = fileTarget.filename;
             }
             else
             {
-                log.DebugFormat("Beginning download of {0}", dl.CurrentUri);
+                tempFile = Path.GetTempFileName();
+                localPath = tempFile;
+            }
 
-                lock (dlMutex)
+            var tracked = new PCL.Network.DownloadFile(urls, localPath, customUserAgent: userAgent);
+            using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
+            var pump = Task.Run(async () =>
+            {
+                while (true)
                 {
-                    if (!downloads.Contains(dl))
+                    try
                     {
-                        downloads.Add(dl);
-
-                        // Schedule for us to get back progress reports.
-                        dl.Progress += FileProgressReport;
-
-                        // And schedule a notification if we're done (or if something goes wrong)
-                        dl.Done += FileDownloadComplete;
+                        var total = tracked.TotalSize > 0 ? tracked.TotalSize : target.size;
+                        ReportProgress(target, total, tracked.DownloadedBytes, batchTotal, completedBytes);
+                        await Task.Delay(200, pumpCts.Token).ConfigureAwait(false);
                     }
-                    queuedDownloads.Remove(dl);
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        log.Debug("Progress pump failed", ex);
+                        break;
+                    }
                 }
-
-                // Encode spaces to avoid confusing URL parsers
-                User.RaiseMessage(Properties.Resources.NetAsyncDownloaderDownloading,
-                                  dl.CurrentUri.ToString().Replace(" ", "%20"));
-
-                // Start the download!
-                dl.Download(cancelToken);
-            }
-        }
-
-        /// <summary>
-        /// Check whether a given download should be deferred to be started later.
-        /// Decision is made based on whether we're already downloading something
-        /// else from the same host.
-        /// </summary>
-        /// <param name="url">A URL we want to download</param>
-        /// <returns>
-        /// true to queue, false to start immediately
-        /// </returns>
-        private bool shouldQueue(Uri url)
-            => !url.IsFile && url.IsAbsoluteUri
-               // Ignore inactive downloads
-               && downloads.Except(queuedDownloads)
-                           .Any(dl => dl.CurrentUri != url
-                                      // Look for active downloads from the same host
-                                      && (dl.CurrentUri.IsAbsoluteUri && dl.CurrentUri.Host == url.Host)
-                                      // Consider done if no bytes left
-                                      && dl.bytesLeft > 0
-                                      // Consider done if already tried and failed
-                                      && dl.error == null);
-
-        private void triggerCompleted()
-        {
-            // Signal that we're done.
-            complete_or_canceled.Set();
-        }
-
-        /// <summary>
-        /// Generates a download progress report.
-        /// </summary>
-        /// <param name="download">The download that progressed</param>
-        /// <param name="bytesDownloaded">The bytes downloaded</param>
-        /// <param name="bytesToDownload">The total amount of bytes we expect to download</param>
-        private void FileProgressReport(DownloadPart download, long bytesDownloaded, long bytesToDownload)
-        {
-            download.size      = bytesToDownload;
-            download.bytesLeft = download.size - bytesDownloaded;
-            TargetProgress?.Invoke(download.target, download.bytesLeft, download.size);
-
-            lock (dlMutex)
-            {
-                var queuedSize = queuedDownloads.Sum(dl => dl.target.size);
-                rateCounter.Size      = queuedSize + downloads.Sum(dl => dl.size);
-                rateCounter.BytesLeft = queuedSize + downloads.Sum(dl => dl.bytesLeft);
-            }
-
-            OverallProgress?.Invoke(rateCounter);
-
-            if (cancelToken.IsCancellationRequested)
-            {
-                download_canceled = true;
-                triggerCompleted();
-            }
-        }
-
-        private void PopFromQueue(string host)
-        {
-            // Make sure the threads don't trip on one another
-            lock (dlMutex)
-            {
-                var next = queuedDownloads.FirstOrDefault(qDl =>
-                    !qDl.CurrentUri.IsAbsoluteUri || qDl.CurrentUri.Host == host);
-                if (next != null)
-                {
-                    log.DebugFormat("Attempting to start queued download {0}", string.Join(", ", next.target.urls));
-                    // Start this host's next queued download
-                    DownloadModule(next);
-                }
-            }
-        }
-
-        /// <summary>
-        /// This method gets called back by `WebClient` when a download is completed.
-        /// It in turncalls the onCompleted hook when *all* downloads are finished.
-        /// </summary>
-        private void FileDownloadComplete(DownloadPart dl,
-                                          Exception?   error,
-                                          bool         canceled,
-                                          string?      etag,
-                                          string       hash)
-        {
-            var doneUri = dl.CurrentUri;
-            if (error != null)
-            {
-                log.InfoFormat("Error downloading {0}: {1}", doneUri, error.Message);
-
-                // Check whether there are any alternate download URLs remaining
-                if (!canceled && dl.HaveMoreUris)
-                {
-                    dl.NextUri();
-                    // Either re-queue this or start the next one, depending on active downloads
-                    DownloadModule(dl);
-                    // Check the host that just failed for queued downloads
-                    PopFromQueue(doneUri.Host);
-                    // Short circuit the completion process so the fallback can run
-                    return;
-                }
-                else
-                {
-                    dl.error = error;
-                }
-            }
-            else
-            {
-                log.InfoFormat("Finished downloading {0}", string.Join(", ", dl.target.urls));
-                dl.bytesLeft = 0;
-                // Let calling code find out how big this file is
-                dl.target.CalculateSize();
-            }
-
-            PopFromQueue(doneUri.Host);
+            });
 
             try
             {
-                // Tell calling code that this file is ready
-                onOneCompleted?.Invoke(dl.target, dl.error, etag, hash);
+                if (target.size > 0)
+                {
+                    ReportProgress(target, target.size, 0, batchTotal, completedBytes);
+                }
+
+                PCL.Network.FileDownloader.DownloadAsync(
+                        urls,
+                        localPath,
+                        useBrowserUserAgent: false,
+                        customUserAgent: userAgent,
+                        cancellationToken: cancelToken,
+                        enableParallelChunks: true,
+                        trackedFile: tracked)
+                    .ConfigureAwait(false)
+                    .GetAwaiter()
+                    .GetResult();
+
+                // CKAN 仓库元数据靠 ETag 判断能否跳过下次刷新；PCL 下载器不回传响应头，这里对仓库流目标补一次 HEAD 取 ETag
+                if (target is DownloadTargetStream && target.urls.Count > 0)
+                {
+                    try
+                    {
+                        etag = Net.CurrentETag(target.urls[0]);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.Debug("获取 ETag 失败", ex);
+                    }
+                }
+
+                // 计算哈希（在删除临时文件之前）
+                try
+                {
+                    var algo = getHashAlgo?.Invoke();
+                    if (algo != null)
+                    {
+                        using var fs = File.OpenRead(localPath);
+                        hash = BitConverter.ToString(algo.ComputeHash(fs)).Replace("-", "");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    log.Warn("计算文件哈希失败", ex);
+                }
+
+                if (target is DownloadTargetStream streamTarget)
+                {
+                    using var fs = File.OpenRead(localPath);
+                    streamTarget.contents.SetLength(0);
+                    fs.CopyTo(streamTarget.contents);
+                    streamTarget.contents.Position = 0;
+                }
+
+                try
+                {
+                    target.CalculateSize();
+                }
+                catch (Exception ex)
+                {
+                    log.Debug("CalculateSize failed", ex);
+                }
+
+                ReportProgress(target, Math.Max(target.size, 0),
+                    Math.Max(0L, target.size), batchTotal, completedBytes);
             }
-            catch (Exception exc)
+            finally
             {
-                // Capture anything that goes wrong with the post-download process as well
-                dl.error ??= exc;
+                pumpCts.Cancel();
+                try { pump.Wait(1000); } catch { }
+                if (tempFile != null)
+                {
+                    TryDelete(tempFile);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 把 github.com 的下载地址改写成「加速前缀 + 原地址」优先尝试，原始地址保留作回退。
+        /// </summary>
+        private static List<string> BuildUrlList(IEnumerable<Uri> uris)
+        {
+            var result = new List<string>();
+            var prefix = GitHubAccelerationEnabled ? NormalizePrefix(GitHubAccelerationPrefix) : "";
+            foreach (var uri in uris)
+            {
+                if (uri == null)
+                {
+                    continue;
+                }
+                var original = uri.IsAbsoluteUri ? uri.AbsoluteUri : uri.ToString();
+                if (string.IsNullOrWhiteSpace(original))
+                {
+                    continue;
+                }
+                if (prefix.Length > 0
+                    && uri.IsAbsoluteUri
+                    && string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    var accelerated = prefix + original;
+                    if (!result.Contains(accelerated))
+                    {
+                        result.Add(accelerated);
+                    }
+                }
+                if (!result.Contains(original))
+                {
+                    result.Add(original);
+                }
+            }
+            return result;
+        }
+
+        private static string NormalizePrefix(string? prefix)
+        {
+            var p = prefix?.Trim() ?? "";
+            if (p.Length == 0 || p.IndexOf('?') >= 0 || p.IndexOf('#') >= 0)
+            {
+                return "";
+            }
+            if (!p.EndsWith("/", StringComparison.Ordinal))
+            {
+                p += "/";
+            }
+            return p;
+        }
+
+        private void ReportProgress(DownloadTarget target,
+                                    long           total,
+                                    long           downloaded,
+                                    long           batchTotal,
+                                    long           completedBytes)
+        {
+            var remaining = total > 0 ? Math.Max(0L, total - downloaded) : 0L;
+            try
+            {
+                TargetProgress?.Invoke(target, remaining, total);
+            }
+            catch (Exception ex)
+            {
+                log.Debug("TargetProgress handler failed", ex);
             }
 
-            // Make sure the threads don't trip on one another
-            lock (dlMutex)
+            if (batchTotal > 0)
             {
-                if (++completed_downloads >= downloads.Count + queuedDownloads.Count)
+                rateCounter.Size = batchTotal;
+                rateCounter.BytesLeft = Math.Max(0L, batchTotal - completedBytes - downloaded);
+            }
+            else
+            {
+                // 元数据缺大小时按原版语义保持 Size=0、BytesLeft 为负数，
+                // 供 StringBuilderUser 用 ExpectedBytes 换算百分比。
+                rateCounter.Size = 0;
+                rateCounter.BytesLeft = -(completedBytes + downloaded);
+            }
+
+            try
+            {
+                OverallProgress?.Invoke(rateCounter);
+            }
+            catch (Exception ex)
+            {
+                log.Debug("OverallProgress handler failed", ex);
+            }
+        }
+
+        private static void TryDelete(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
                 {
-                    log.DebugFormat("Triggering completion at {0} completed, {1} started, {2} queued", completed_downloads, downloads.Count, queuedDownloads.Count);
-                    triggerCompleted();
+                    File.Delete(path);
                 }
+            }
+            catch
+            {
+                // best effort
             }
         }
     }

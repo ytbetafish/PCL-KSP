@@ -746,6 +746,163 @@ public static class SelfTestRunner
             return $"批量 {sampleId}+{secondId} → 安装 {plan.ToInstall.Count}、升级 {plan.ToUpgrade.Count}、移除 {plan.ToRemove.Count}";
         });
 
+        await CaseAsync("ckan/download-bridge-config-sync", () =>
+        {
+            var oldEnabled = CKAN.NetAsyncDownloader.GitHubAccelerationEnabled;
+            var oldPrefix = CKAN.NetAsyncDownloader.GitHubAccelerationPrefix;
+            try
+            {
+                using var ms = new ModService();
+                ms.GitHubAccelerationEnabled = true;
+                ms.GitHubAccelerationPrefix = "https://demo.invalid/";
+                if (!CKAN.NetAsyncDownloader.GitHubAccelerationEnabled)
+                    throw new InvalidOperationException("ModService.GitHubAccelerationEnabled 未同步到下载桥接层");
+                if (CKAN.NetAsyncDownloader.GitHubAccelerationPrefix != "https://demo.invalid/")
+                    throw new InvalidOperationException("ModService.GitHubAccelerationPrefix 未同步到下载桥接层：" + CKAN.NetAsyncDownloader.GitHubAccelerationPrefix);
+                return "属性写入即同步到 NetAsyncDownloader 静态桥接配置";
+            }
+            finally
+            {
+                CKAN.NetAsyncDownloader.GitHubAccelerationEnabled = oldEnabled;
+                CKAN.NetAsyncDownloader.GitHubAccelerationPrefix = oldPrefix;
+            }
+        });
+
+        await CaseAsync("ckan/download-bridge-accel", async () =>
+        {
+            // 本地假加速前缀服务：确认 NetAsyncDownloader 走的确实是 PCL 下载器，且 github.com 地址先套加速前缀。
+            var body = System.Text.Encoding.UTF8.GetBytes("pcl-download-bridge-ok\n");
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            var requests = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            using var serverCts = new System.Threading.CancellationTokenSource();
+            var serverTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!serverCts.IsCancellationRequested)
+                    {
+                        using var client = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                        using var stream = client.GetStream();
+                        var sb = new System.Text.StringBuilder();
+                        var buf = new byte[4096];
+                        while (!sb.ToString().Contains("\r\n\r\n"))
+                        {
+                            var n = await stream.ReadAsync(buf, 0, buf.Length, serverCts.Token).ConfigureAwait(false);
+                            if (n <= 0) break;
+                            sb.Append(System.Text.Encoding.ASCII.GetString(buf, 0, n));
+                        }
+                        requests.Enqueue(sb.ToString().Split('\n')[0].Trim());
+                        var header = System.Text.Encoding.ASCII.GetBytes(
+                            $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(header, 0, header.Length, serverCts.Token).ConfigureAwait(false);
+                        await stream.WriteAsync(body, 0, body.Length, serverCts.Token).ConfigureAwait(false);
+                        await stream.FlushAsync(serverCts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (ObjectDisposedException) { }
+                catch (System.Net.Sockets.SocketException) { }
+            });
+
+            var oldEnabled = CKAN.NetAsyncDownloader.GitHubAccelerationEnabled;
+            var oldPrefix = CKAN.NetAsyncDownloader.GitHubAccelerationPrefix;
+            var tmp = Path.Combine(Path.GetTempPath(), $"pcl-bridge-{Guid.NewGuid():N}.bin");
+            try
+            {
+                CKAN.NetAsyncDownloader.GitHubAccelerationEnabled = true;
+                CKAN.NetAsyncDownloader.GitHubAccelerationPrefix = $"http://127.0.0.1:{port}/";
+                var url = new Uri("https://github.com/pcl-ksp-selftest/no-such-repo/raw/main/probe.bin");
+                var target = new CKAN.NetAsyncDownloader.DownloadTargetFile(url, tmp, 0);
+                var dl = new CKAN.NetAsyncDownloader(new CKAN.NullUser(),
+                    () => System.Security.Cryptography.SHA256.Create(), "Pcl.Ckan.SelfTest");
+                var progressEvents = 0;
+                CKAN.NetAsyncDownloader.DownloadTarget? doneTarget = null;
+                Exception? doneError = null;
+                string? doneEtag = "unset";
+                string doneHash = "";
+                dl.TargetProgress += (t, left, total) => System.Threading.Interlocked.Increment(ref progressEvents);
+                dl.onOneCompleted += (t, err, etag, hash) =>
+                {
+                    doneTarget = t;
+                    doneError = err;
+                    doneEtag = etag;
+                    doneHash = hash;
+                };
+                dl.DownloadAndWait(new[] { target });
+
+                if (!File.Exists(tmp)) throw new InvalidOperationException("下载文件不存在：" + tmp);
+                var actual = File.ReadAllBytes(tmp);
+                if (!actual.AsSpan().SequenceEqual(body))
+                    throw new InvalidOperationException($"下载内容不一致（{actual.Length} 字节）");
+                var expectedHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(body));
+                if (!string.Equals(doneHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"SHA256 不一致：{doneHash} ≠ {expectedHash}");
+                if (doneError != null) throw new InvalidOperationException("onOneCompleted 带错：" + doneError.Message);
+                if (doneTarget != target) throw new InvalidOperationException("onOneCompleted 的 target 不对");
+                if (progressEvents == 0) throw new InvalidOperationException("TargetProgress 没有触发");
+                if (target.size != body.Length) throw new InvalidOperationException($"target.size 未回调 CalculateSize：{target.size} ≠ {body.Length}");
+                if (!requests.Any(r => r.Contains("github.com/pcl-ksp-selftest/no-such-repo", StringComparison.Ordinal)))
+                    throw new InvalidOperationException("加速前缀未生效，本地服务收到的请求：" + string.Join(" | ", requests));
+                return $"本地前缀收到 {requests.Count} 个请求（首条={requests.FirstOrDefault()}）；内容 {body.Length} 字节；SHA256 一致；etag={(doneEtag == null ? "null" : doneEtag)}；进度事件 {progressEvents} 次";
+            }
+            finally
+            {
+                CKAN.NetAsyncDownloader.GitHubAccelerationEnabled = oldEnabled;
+                CKAN.NetAsyncDownloader.GitHubAccelerationPrefix = oldPrefix;
+                serverCts.Cancel();
+                try { listener.Stop(); } catch { }
+                try { await serverTask.ConfigureAwait(false); } catch { }
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        });
+
+        await CaseAsync("ckan/download-bridge-fallback", () =>
+        {
+            // 确定性验证回退链：github.com 的 https 地址生成 [加速前缀+原地址, 原地址]，
+            // 前缀不可用时 PCL FileDownloader 会按列表顺序尝试下一个地址（原地址）。
+            var buildUrlList = typeof(CKAN.NetAsyncDownloader).GetMethod("BuildUrlList",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            if (buildUrlList == null) throw new InvalidOperationException("找不到 NetAsyncDownloader.BuildUrlList");
+            var oldEnabled = CKAN.NetAsyncDownloader.GitHubAccelerationEnabled;
+            var oldPrefix = CKAN.NetAsyncDownloader.GitHubAccelerationPrefix;
+            try
+            {
+                var gh = new Uri("https://github.com/KSP-CKAN/CKAN-meta/archive/master.tar.gz");
+                var other = new Uri("https://example.invalid/mod.zip");
+
+                CKAN.NetAsyncDownloader.GitHubAccelerationEnabled = true;
+                CKAN.NetAsyncDownloader.GitHubAccelerationPrefix = "https://ghfast.top";
+                var list = (List<string>)buildUrlList.Invoke(null, new object[] { new List<Uri> { gh, other } })!;
+                var expected = new List<string>
+                {
+                    "https://ghfast.top/https://github.com/KSP-CKAN/CKAN-meta/archive/master.tar.gz",
+                    "https://github.com/KSP-CKAN/CKAN-meta/archive/master.tar.gz",
+                    "https://example.invalid/mod.zip"
+                };
+                if (!list.SequenceEqual(expected))
+                    throw new InvalidOperationException("加速 URL 列表不对：" + string.Join(" | ", list));
+
+                CKAN.NetAsyncDownloader.GitHubAccelerationEnabled = false;
+                list = (List<string>)buildUrlList.Invoke(null, new object[] { new List<Uri> { gh } })!;
+                if (list.Count != 1 || list[0] != gh.AbsoluteUri)
+                    throw new InvalidOperationException("关闭加速后不应改写地址：" + string.Join(" | ", list));
+
+                CKAN.NetAsyncDownloader.GitHubAccelerationEnabled = true;
+                CKAN.NetAsyncDownloader.GitHubAccelerationPrefix = "https://ghfast.top/?x=1";
+                list = (List<string>)buildUrlList.Invoke(null, new object[] { new List<Uri> { gh } })!;
+                if (list.Count != 1 || list[0] != gh.AbsoluteUri)
+                    throw new InvalidOperationException("非法前缀应被忽略：" + string.Join(" | ", list));
+
+                return "github.com 地址优先走加速前缀、原地址保留回退；关闭加速/非法前缀时不改写";
+            }
+            finally
+            {
+                CKAN.NetAsyncDownloader.GitHubAccelerationEnabled = oldEnabled;
+                CKAN.NetAsyncDownloader.GitHubAccelerationPrefix = oldPrefix;
+            }
+        });
         await CaseSkipAsync("ckan/scan-unmanaged", "会写注册表（非只读），本轮不执行，避免改动你的实例状态");
     }
 

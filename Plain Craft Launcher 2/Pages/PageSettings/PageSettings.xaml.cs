@@ -141,6 +141,8 @@ public partial class PageSettings
             svc.MirrorUrls = TxtMirrorUrls.Text.Split(new[]{'\r','\n'}, StringSplitOptions.RemoveEmptyEntries)
                             .Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
             svc.OfficialRepoUrl = KspSettings.Current.CkanMasterRepoUrl;
+            svc.GitHubAccelerationEnabled = KspSettings.Current.GitHubAccelerationEnabled;
+            svc.GitHubAccelerationPrefix = KspSettings.Current.GitHubAccelerationPrefix ?? "";
             svc.RepoStrategy = (CboStrategy.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag as string ?? "OfficialFirst";
             await svc.RefreshMasterRegistryAsync();
             LabCkanStatus.Text = "索引刷新完成。";

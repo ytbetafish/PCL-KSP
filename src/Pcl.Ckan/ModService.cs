@@ -49,8 +49,7 @@ public sealed class ModService : IModService, IDisposable
     private Task? _warmTask;
     private readonly SemaphoreSlim _catalogGate = new(1, 1);
     /// <summary>
-    /// 安装/卸载写入门控。CKAN 的 ModuleInstaller 与 registry 都不支持并发写，且下载地址加速改写
-    /// 用的 _accelOriginals 是非线程安全字典、会直接改 CkanModule.download，多个写操作必须串行。
+    /// 安装/卸载写入门控。CKAN 的 ModuleInstaller 与 registry 都不支持并发写，多个写操作必须串行。
     /// </summary>
     private readonly SemaphoreSlim _planGate = new(1, 1);
     /// <summary>仓库网络刷新进行中：此时搜索直接吃已有缓存，避免被刷新的网络耗时阻塞。</summary>
@@ -224,13 +223,30 @@ public sealed class ModService : IModService, IDisposable
     public string OfficialRepoUrl { get; set; } = "https://github.com/KSP-CKAN/CKAN-meta/archive/master.tar.gz";
     /// <summary>One of "MirrorOnly" / "OfficialFirst" / "OfficialOnly".</summary>
     public string RepoStrategy { get; set; } = "OfficialFirst";
-    /// <summary>是否对 CKAN 模块的 GitHub 下载链接套用公共加速前缀。</summary>
-    public bool GitHubAccelerationEnabled { get; set; }
-    /// <summary>加速前缀，如 https://ghfast.top/，直接拼在原地址前。</summary>
-    public string GitHubAccelerationPrefix { get; set; } = "";
+    private bool _gitHubAccelerationEnabled;
+    /// <summary>是否对 CKAN 模块的 GitHub 下载链接套用公共加速前缀（写入即同步到下载桥接层）。</summary>
+    public bool GitHubAccelerationEnabled
+    {
+        get => _gitHubAccelerationEnabled;
+        set
+        {
+            _gitHubAccelerationEnabled = value;
+            NetAsyncDownloader.GitHubAccelerationEnabled = value;
+        }
+    }
 
-    /// <summary>被加速改写前的原始下载地址，用于失败回退。</summary>
-    private readonly System.Collections.Generic.Dictionary<CkanModule, System.Collections.Generic.List<Uri>> _accelOriginals = new();
+    private string _gitHubAccelerationPrefix = "";
+    /// <summary>加速前缀，如 https://ghfast.top/，直接拼在原地址前（写入即同步到下载桥接层）。</summary>
+    public string GitHubAccelerationPrefix
+    {
+        get => _gitHubAccelerationPrefix;
+        set
+        {
+            _gitHubAccelerationPrefix = value ?? "";
+            NetAsyncDownloader.GitHubAccelerationPrefix = _gitHubAccelerationPrefix;
+        }
+    }
+
 
     /// <inheritdoc />
     public async Task RefreshMasterRegistryAsync(CancellationToken cancellationToken = default)
@@ -286,25 +302,54 @@ public sealed class ModService : IModService, IDisposable
         try
         {
             var repos = DistinctRepos(_registryManager.registry.Repositories.Values);
-            // 仓库下载必须有界：镜像不通时不设超时会永久持锁，把目录读取全拖死
-            using var refreshCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(120));
-            using var linkedCts = cancellationToken.CanBeCanceled
-                ? System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, refreshCts.Token)
-                : null;
-            var refreshToken = linkedCts?.Token ?? refreshCts.Token;
-            var downloader = new NetAsyncDownloader(_user,
-                () => (System.Security.Cryptography.HashAlgorithm?)null,
-                UserAgent,
-                refreshToken);
-            lock (_repoLock)
+            var refreshed = new List<string>();
+            var failed = new List<string>();
+            string? lastError = null;
+
+            // 逐源刷新：每个源独立超时与容错，某个镜像（如已下线的 api.kerbcat.cn）不可用
+            // 不会拖垮其它可用源。
+            foreach (var repo in repos)
             {
-                var updateResult = _repoData.Update(repos, _instance.Game, false, downloader, _user, UserAgent);
-                Trace($"仓库 Update 完成: {updateResult}（{swRefresh.ElapsedMilliseconds}ms）");
+                if (TryRefreshRepo(repo, cancellationToken, ref lastError))
+                    refreshed.Add(repo.name);
+                else
+                    failed.Add(repo.name);
+            }
+
+            // 配置的源全部不可用时回退官方源（github.com 地址由下载桥接层自动套加速前缀）再试一次。
+            if (refreshed.Count == 0)
+            {
+                var official = await EnsureOfficialRepoEntryAsync(cancellationToken).ConfigureAwait(false);
+                if (official != null && !repos.Any(r => r.Equals(official)))
+                {
+                    if (TryRefreshRepo(official, cancellationToken, ref lastError))
+                        refreshed.Add(official.name);
+                    else
+                        failed.Add(official.name);
+                }
+            }
+
+            if (refreshed.Count == 0)
+            {
+                throw new InvalidOperationException(lastError ?? "没有可用的仓库源");
+            }
+
+            Trace($"仓库刷新完成: 成功=[{string.Join(", ", refreshed)}]；失败=[{string.Join(", ", failed)}]（{swRefresh.ElapsedMilliseconds}ms）");
+            if (failed.Count > 0)
+            {
+                try
+                {
+                    _user.RaiseMessage("部分仓库源不可用，已使用可用源刷新目录。");
+                }
+                catch (System.Exception innerEx)
+                {
+                    Swallow.Report(innerEx);
+                }
             }
         }
         catch (Exception ex)
         {
-            Trace($"仓库 Update 失败（{swRefresh.ElapsedMilliseconds}ms）: {ex.GetType().Name}: {ex.Message}");
+            Trace($"仓库刷新失败（{swRefresh.ElapsedMilliseconds}ms）: {ex.GetType().Name}: {ex.Message}");
             try
             {
                 _user.RaiseError("刷新仓库注册表失败: " + ex.Message);
@@ -342,6 +387,75 @@ public sealed class ModService : IModService, IDisposable
         _ = WarmUpAsync(CancellationToken.None);
     }
 
+    /// <summary>
+    /// 刷新单个仓库源：独立 120 秒超时预算，失败只记录不抛出（由调用方决定兜底/报错）。
+    /// </summary>
+    private bool TryRefreshRepo(CKAN.Repository repo, CancellationToken cancellationToken, ref string? lastError)
+    {
+        // 仓库下载必须有界：镜像不通时不设超时会永久持锁，把目录读取全拖死
+        using var cts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(120));
+        var downloader = new NetAsyncDownloader(_user,
+            () => (System.Security.Cryptography.HashAlgorithm?)null,
+            UserAgent,
+            cts.Token);
+        try
+        {
+            lock (_repoLock)
+            {
+                var result = _repoData.Update(new[] { repo }, _instance!.Game, false, downloader, _user, UserAgent);
+                Trace($"仓库 Update 完成[{repo.name}]: {result}");
+            }
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            lastError = $"{repo.name}: {ex.Message}";
+            Trace($"仓库 Update 失败[{repo.name}]: {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 确保注册表里有官方仓库条目（MirrorOnly 时注册表里可能没有），返回该条目。
+    /// </summary>
+    private async Task<CKAN.Repository?> EnsureOfficialRepoEntryAsync(CancellationToken cancellationToken)
+    {
+        var uri = OfficialRepoUrl?.Trim() ?? "";
+        if (uri.Length == 0)
+        {
+            return null;
+        }
+        await _catalogGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var registry = _registryManager!.registry;
+            var existing = registry.Repositories.Values.FirstOrDefault(r => r.uri != null &&
+                string.Equals(r.uri.ToString(), uri, StringComparison.OrdinalIgnoreCase));
+            if (existing != null)
+            {
+                return existing;
+            }
+            var repo = new CKAN.Repository("CKAN-Official", uri);
+            registry.RepositoriesAdd(repo);
+            _registryManager.Save();
+            Trace($"已补入官方仓库条目用于兜底: {uri}");
+            return repo;
+        }
+        catch (Exception ex)
+        {
+            Trace($"补入官方仓库条目失败: {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            _catalogGate.Release();
+        }
+    }
     /// <inheritdoc />
     public async Task<IReadOnlyList<ModSearchResult>> SearchAsync(string? query, CancellationToken cancellationToken = default)
     {
@@ -1522,25 +1636,13 @@ public sealed class ModService : IModService, IDisposable
                 // 部分模组元数据缺 download_size / install_size，CKAN 的进度分母会是 0（百分比恒 0），
                 // 这里按目录里的模块大小估一个总量，交给 StringBuilderUser 换算百分比。
                 Log.ExpectedBytes = desired.Sum(m => Math.Max(0L, m.download_size) + Math.Max(0L, m.install_size));
-                var accelerated = ApplyGitHubAcceleration(desired);
                 try
                 {
-                    try
-                    {
-                        installer.InstallList(desired, opts, _registryManager, ref possibleConfigOnlyDirs,
-                            userAgent: UserAgent, ConfirmPrompt: false);
-                    }
-                    catch when (accelerated)
-                    {
-                        // 加速前缀失效时回退到原始地址重试一次，避免卡在下载失败。
-                        RestoreGitHubAcceleration();
-                        installer.InstallList(desired, opts, _registryManager, ref possibleConfigOnlyDirs,
-                            userAgent: UserAgent, ConfirmPrompt: false);
-                    }
+                    installer.InstallList(desired, opts, _registryManager, ref possibleConfigOnlyDirs,
+                        userAgent: UserAgent, ConfirmPrompt: false);
                 }
                 finally
                 {
-                    RestoreGitHubAcceleration();
                     Log.ExpectedBytes = 0;
                 }
             }
@@ -1549,73 +1651,6 @@ public sealed class ModService : IModService, IDisposable
 
             progress?.Report($"Plan for '{plan.Target}' applied.");
         }, cancellationToken);
-    }
-
-    /// <summary>把 github.com 的下载地址改写成「加速前缀 + 原地址」，返回是否改写了任何模组。</summary>
-    private bool ApplyGitHubAcceleration(System.Collections.Generic.IEnumerable<CkanModule> mods)
-    {
-        _accelOriginals.Clear();
-        if (!GitHubAccelerationEnabled)
-        {
-            return false;
-        }
-        var prefix = GitHubAccelerationPrefix?.Trim() ?? "";
-        if (prefix.Length == 0)
-        {
-            return false;
-        }
-        if (!prefix.EndsWith("/", System.StringComparison.Ordinal))
-        {
-            prefix += "/";
-        }
-        foreach (var mod in mods)
-        {
-            if (mod.download == null || mod.download.Count == 0)
-            {
-                continue;
-            }
-            var copy = new System.Collections.Generic.List<Uri>(mod.download.Count);
-            var changed = false;
-            foreach (var u in mod.download)
-            {
-                if (string.Equals(u.Scheme, "https", System.StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(u.Host, "github.com", System.StringComparison.OrdinalIgnoreCase))
-                {
-                    // 前缀自带 query（如 ?url=）时拼出来的地址是坏的；这种配置直接跳过改写，走原始地址。
-                    if (prefix.IndexOf('?') < 0 && prefix.IndexOf('#') < 0 &&
-                        Uri.TryCreate(prefix + u.AbsoluteUri, System.UriKind.Absolute, out var accelUri))
-                    {
-                        copy.Add(accelUri);
-                        changed = true;
-                    }
-                    else
-                    {
-                        copy.Add(u);
-                    }
-                }
-                else
-                {
-                    copy.Add(u);
-                }
-            }
-            if (!changed)
-            {
-                continue;
-            }
-            _accelOriginals[mod] = mod.download;
-            mod.download = copy;
-        }
-        return _accelOriginals.Count > 0;
-    }
-
-    /// <summary>恢复被改写的下载地址。</summary>
-    private void RestoreGitHubAcceleration()
-    {
-        foreach (var pair in _accelOriginals)
-        {
-            pair.Key.download = pair.Value;
-        }
-        _accelOriginals.Clear();
     }
 
     /// <inheritdoc />

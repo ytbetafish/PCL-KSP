@@ -1,8 +1,6 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
-using System.Threading;
-using System.Security.Cryptography;
 
 namespace CKAN
 {
@@ -23,10 +21,9 @@ namespace CKAN
                 this.mimeType = mimeType;
             }
 
+            // PCL-KSP：原版 DownloadWith(ResumingWebClient...) 已随 WebClient 下载实现一起移除，
+            // 实际下载由 NetAsyncDownloader 转发给 PCL 下载引擎完成。
             public abstract long CalculateSize();
-            public abstract void DownloadWith(ResumingWebClient wc, Uri url,
-                                              HashAlgorithm? hasher,
-                                              CancellationToken? cancelToken = default);
 
             public override string ToString() => string.Join(", ", urls);
         }
@@ -58,13 +55,6 @@ namespace CKAN
                 return size;
             }
 
-            public override void DownloadWith(ResumingWebClient wc, Uri url,
-                                              HashAlgorithm? hasher,
-                                              CancellationToken? cancelToken = default)
-            {
-                wc.DownloadFileAsyncWithResume(url, filename, size, hasher, cancelToken);
-            }
-
             public override string ToString() => $"{base.ToString()} => {filename}";
         }
 
@@ -91,13 +81,6 @@ namespace CKAN
             {
                 size = contents.Length;
                 return size;
-            }
-
-            public override void DownloadWith(ResumingWebClient wc, Uri url,
-                                              HashAlgorithm? hasher,
-                                              CancellationToken? cancelToken = default)
-            {
-                wc.DownloadFileAsyncWithResume(url, contents, hasher);
             }
 
             public void Dispose()
